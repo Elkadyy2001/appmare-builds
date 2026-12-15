@@ -147,6 +147,10 @@ ensure_maui_sdk_pack() {
 publish_web_server() {
     DOTNET_MAJOR=$(detect_dotnet_major)
     install_dotnet "$DOTNET_MAJOR"
+    # The MauiWeb patcher targets the final .NET 11 runtime, alongside the pinned RC SDK.
+    if [ "$DOTNET_MAJOR" = 11 ] && ! dotnet --list-runtimes | grep -q 'Microsoft.NETCore.App 11.0.0 \['; then
+        curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --runtime dotnet --version 11.0.0 --install-dir "$HOME/.dotnet"
+    fi
     # NativeAOT links with clang; zlib for System.IO.Compression.
     if ! command -v clang &>/dev/null || ! dpkg -s zlib1g-dev &>/dev/null; then
         $SUDO apt-get update -qq && DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq clang zlib1g-dev
