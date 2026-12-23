@@ -124,6 +124,17 @@ jobs:
           exit "$BUILD_EXIT"
 
 
+      # This repository is public and so are its artifacts: the files are locked for AppMare's server first.
+      - name: Lock the build files
+        if: success()
+        shell: bash
+        env:
+          F1: ${{ env.aab-path }}
+          F2: ${{ env.apk-path }}
+          F3: ${{ env.key-path }}
+          F4: ${{ env.creds-path }}
+        run: bash .github/scripts/seal.sh sealed "$F1" "$F2" "$F3" "$F4"
+
       # Hand the build outputs to the server (it downloads this artifact by name).
       - name: Upload artifacts
         if: success()
@@ -131,11 +142,7 @@ jobs:
         with:
           name: ${{ inputs.platform }}-build
           if-no-files-found: ignore
-          path: |
-            ${{ env.aab-path }}
-            ${{ env.apk-path }}
-            ${{ env.key-path }}
-            ${{ env.creds-path }}
+          path: sealed/
 
   # ── Apple (iOS + macOS) ───────────────────────────────────────────────────
   apple:
@@ -202,6 +209,15 @@ jobs:
           exit "$BUILD_EXIT"
 
 
+      # This repository is public and so are its artifacts: the files are locked for AppMare's server first.
+      - name: Lock the build files
+        if: success()
+        shell: bash
+        env:
+          F1: ${{ env.ipa-path }}
+          F2: ${{ env.pkg-path }}
+        run: bash .github/scripts/seal.sh sealed "$F1" "$F2"
+
       # Hand the build outputs to the server (it downloads this artifact by name).
       - name: Upload artifacts
         if: success()
@@ -209,9 +225,7 @@ jobs:
         with:
           name: ${{ inputs.platform }}-build
           if-no-files-found: ignore
-          path: |
-            ${{ env.ipa-path }}
-            ${{ env.pkg-path }}
+          path: sealed/
 
   # ── Windows ────────────────────────────────────────────────────────────────
   windows:
@@ -277,6 +291,14 @@ jobs:
           exit "$BUILD_EXIT"
 
 
+      # This repository is public and so are its artifacts: the files are locked for AppMare's server first.
+      - name: Lock the build files
+        if: success()
+        shell: bash
+        env:
+          F1: ${{ env.exe-path }}
+        run: bash .github/scripts/seal.sh sealed "$F1"
+
       # Hand the build outputs to the server (it downloads this artifact by name).
       - name: Upload artifacts
         if: success()
@@ -284,8 +306,7 @@ jobs:
         with:
           name: Windows-build
           if-no-files-found: ignore
-          path: |
-            ${{ env.exe-path }}
+          path: sealed/
 
   # ── Web (WASM → Firebase Hosting) ─────────────────────────────────────────
   web:
@@ -471,10 +492,18 @@ jobs:
             exit 1
           fi
 
+      # This repository is public and so are its artifacts: the files are locked for AppMare's server first.
+      - name: Lock the build files
+        if: success()
+        shell: bash
+        env:
+          F1: web-site.tar.gz
+        run: bash .github/scripts/seal.sh sealed "$F1"
+
       - name: Upload artifacts
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: WebServer-build
-          path: web-site.tar.gz
+          path: sealed/
           retention-days: 7
