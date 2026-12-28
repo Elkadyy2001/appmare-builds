@@ -29,6 +29,8 @@ sdk_version_args() {
         [ "$2" = "ps" ] && echo "-Channel $1.0" || echo "--channel $1.0"
     fi
 }
+# fastlane is on GitHub's Macs, not on its Linux machines (Android builds run there).
+need_fastlane() { command -v fastlane >/dev/null 2>&1 || sudo gem install fastlane --no-document -q; }
 install_dotnet() {
     local major="$1"
     echo ">>> Installing .NET ${major}.0..."
@@ -78,6 +80,35 @@ notify() {
         }" || true
 }
 
+# ── iOS / Mac workload together with the Xcode it was made for ────────────
+# The iOS SDK 27.3 only builds with Xcode 27.3. A new workload is out before GitHub has its Xcode, so the newest pair that
+# is really on this machine is used: first today's workload, then the last one known to work with an older Xcode.
+xcode_for_workload() {   # platform (iOS | MacCatalyst) → path of the matching Xcode, or nothing
+    local root need
+    root=$(dirname "$(readlink -f "$(command -v dotnet)" 2>/dev/null || command -v dotnet)")
+    need=$(ls -d "$root/packs/Microsoft.$1.Sdk.net${DOTNET_MAJOR}.0_"* "$HOME/.dotnet/packs/Microsoft.$1.Sdk.net${DOTNET_MAJOR}.0_"* 2>/dev/null | sed 's/.*_//' | sort -V | tail -1 || true)
+    [ -n "$need" ] || return 0
+    ls -d "/Applications/Xcode_${need}.app" "/Applications/Xcode_${need}."*.app 2>/dev/null | sort -V | tail -1 || true
+}
+install_apple_workload() {   # workload id, platform
+    local found version
+    echo ">>> Xcodes here: $(ls -d /Applications/Xcode*.app | tr '\n' ' ')"
+    dotnet workload install "$1"   # (with --skip-manifest-update it installed the workload of an older preview)
+    found=$(xcode_for_workload "$2")
+    for version in 11.0.100.1; do
+        [ -n "$found" ] && break
+        echo ">>> No Xcode here for today's $1; trying workload set $version"
+        dotnet workload uninstall "$1" || true
+        rm -rf "$(dirname "$(command -v dotnet)")/packs/Microsoft.$2.Sdk.net"* "$HOME/.dotnet/packs/Microsoft.$2.Sdk.net"*
+        dotnet workload install "$1" --version "$version"
+        found=$(xcode_for_workload "$2")
+    done
+    [ -n "$found" ] || { echo "error: no Xcode on this machine fits the $1 workload"; exit 1; }
+    echo ">>> Using $found"
+    sudo xcode-select -s "$found"
+    xcodebuild -version
+}
+
 # ── Keychain setup (iOS + macOS) ───────────────────────────────────────────
 setup_keychain() {
     security create-keychain -p 2001 build.keychain
@@ -87,35 +118,26 @@ setup_keychain() {
     security set-keychain-settings -t 3600 -u build.keychain
 }
 
-# ── Apple signing via fastlane cert + sigh (no git repo needed) ────────────
-install_apple_signing() {
-    local bundle_id="$1"
-    local platform="${2:-ios}"   # ios | macos
+# ── Apple signing: certificate and profile from the customer's App Store Connect key (apple_signing.py) ──
+install_apple_signing() {   # bundle id, ios | mac → PROFILE_NAME
+    local out=/tmp/apple-signing file
+    rm -rf "$out"; mkdir -p "$out"
+    python3 -m venv /tmp/signing-env
+    /tmp/signing-env/bin/pip install -q pycryptodome==3.23.0   # fixed: another version could compute another key
+    NEEDS_PUSH=$(grep -rqs "aps-environment" SampleApp/Platforms/*/Entitlements.plist && echo 1 || echo 0) \
+        /tmp/signing-env/bin/python "$GITHUB_WORKSPACE/.github/scripts/apple_signing.py" "$1" "$2" "$out"
 
-    local api_key_json
-    api_key_json=$(jq -n \
-        --arg key       "$APIKEY" \
-        --arg key_id    "$KEYID" \
-        --arg issuer_id "$ISSUERID" \
-        '{key: $key, key_id: $key_id, issuer_id: $issuer_id, in_house: false}')
-
-    # Download/create distribution certificate → installs into keychain
-    fastlane cert \
-        --api_key "$api_key_json" \
-        --platform "$platform" \
-        --output_path /tmp/certs
-
-    security set-key-partition-list \
-        -S apple-tool:,apple:,codesign: \
-        -s -k 2001 build.keychain
-
-    # Download/create provisioning profile → installs into ~/Library/MobileDevice/Provisioning Profiles/
-    fastlane sigh \
-        --api_key "$api_key_json" \
-        --app_identifier "$bundle_id" \
-        --platform "$platform" \
-        --output_path /tmp/profiles \
-        --skip_install false
+    for file in AppleWWDRCAG2 AppleWWDRCAG3 AppleWWDRCAG4 AppleWWDRCAG6; do   # Apple's own certificates in between
+        curl -fsSL -o "$out/$file.crt" "https://www.apple.com/certificateauthority/$file.cer" && security import "$out/$file.crt" -k build.keychain >/dev/null 2>&1 || true
+    done
+    security import "$out/key.pem" -k build.keychain -T /usr/bin/codesign -T /usr/bin/productbuild -T /usr/bin/productsign -T /usr/bin/security
+    for file in "$out"/*.cer; do security import "$file" -k build.keychain; done
+    rm -f "$out/key.pem"
+    security set-key-partition-list -S apple-tool:,apple:,codesign:,productbuild:,productsign: -s -k 2001 build.keychain >/dev/null
+    for file in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+        mkdir -p "$file"; cp "$out"/*provision* "$file/"
+    done
+    PROFILE_NAME=$(cat "$out/profile-name.txt")
 }
 
 # ── Set artifact paths as GitHub env vars ─────────────────────────────────
@@ -312,6 +334,7 @@ playnew)
 
     # Deploy via fastlane supply (pre-installed on macOS runners)
     echo "$PLAYDATA" > /tmp/play-key.json
+    need_fastlane
     fastlane supply \
         --aab "$AAB" \
         --json_key /tmp/play-key.json \
@@ -348,6 +371,7 @@ playkey)
     AAB=$(find SampleApp/bin/Release/net${DOTNET_MAJOR}.0-android/publish -name "*Signed*.aab" | head -1)
 
     echo "$PLAYDATA" > /tmp/play-key.json
+    need_fastlane
     fastlane supply \
         --aab "$AAB" \
         --json_key /tmp/play-key.json \
@@ -366,24 +390,21 @@ IOS)
     download_project
     DOTNET_MAJOR=$(detect_dotnet_major)
     install_dotnet "$DOTNET_MAJOR"
-    dotnet workload install maui-ios --skip-manifest-update
+    install_apple_workload maui-ios iOS
     BUNDLE_ID=$(detect_bundle_id)
 
-    sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)" || true
-
     setup_keychain
-    install_apple_signing "$BUNDLE_ID" "ios"
+    install_apple_signing "$BUNDLE_ID" ios
 
-    CODE_SIGNING_KEY=$(security find-identity -p codesigning -v \
-        | grep '"' | head -n1 | awk -F '"' '{print $2}')
-    PROFILE=$(ls ~/Library/MobileDevice/Provisioning\ Profiles/*.mobileprovision 2>/dev/null | head -1)
+    CODE_SIGNING_KEY=$(security find-identity -p codesigning -v build.keychain | grep '"' | head -n1 | awk -F '"' '{print $2}' || true)
+    [ -n "$CODE_SIGNING_KEY" ] || { echo "error: the signing certificate could not be used on this machine"; exit 1; }
 
     dotnet publish SampleApp/SampleApp.csproj -f "net${DOTNET_MAJOR}.0-ios" -c Release \
         -p:TargetFrameworks="net${DOTNET_MAJOR}.0-ios" \
         -p:ArchiveOnBuild=true \
         -p:RuntimeIdentifier=ios-arm64 \
         -p:CodesignKey="$CODE_SIGNING_KEY" \
-        -p:CodesignProvision="$PROFILE"
+        -p:CodesignProvision="$PROFILE_NAME"
 
     IPA=$(find SampleApp/bin/Release/net${DOTNET_MAJOR}.0-ios/ios-arm64/publish \
         -name "*.ipa" | head -1)
@@ -402,23 +423,53 @@ IOS)
     ;;
 
 # ─────────────────────────────────────────────────────────────────────────
+# iOS without an Apple key: only proves that the app builds (AppMare's own tests; the app never offers it).
+# ─────────────────────────────────────────────────────────────────────────
+IOSCheck)
+    download_project
+    DOTNET_MAJOR=$(detect_dotnet_major)
+    install_dotnet "$DOTNET_MAJOR"
+    install_apple_workload maui-ios iOS
+    # Push and the like need a profile, and this build has none.
+    for f in SampleApp/Platforms/*/Entitlements.plist; do printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict></dict></plist>' > "$f"; done
+    dotnet publish SampleApp/SampleApp.csproj -f "net${DOTNET_MAJOR}.0-ios" -c Release \
+        -p:TargetFrameworks="net${DOTNET_MAJOR}.0-ios" -p:RuntimeIdentifier=ios-arm64 -p:EnableCodeSigning=false -p:ArchiveOnBuild=false -p:BuildIpa=true
+    IPA=$(find SampleApp/bin/Release -name "*.ipa" | head -1)
+    [ -n "$IPA" ] || { echo "error: no .ipa was made"; exit 1; }
+    set_env "ipa-path" "$IPA"
+    ;;
+
+# The same for the Mac.
+MACCheck)
+    download_project
+    DOTNET_MAJOR=$(detect_dotnet_major)
+    install_dotnet "$DOTNET_MAJOR"
+    install_apple_workload maui-maccatalyst MacCatalyst
+    # Push and the like need a profile, and this build has none.
+    for f in SampleApp/Platforms/*/Entitlements.plist; do printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict></dict></plist>' > "$f"; done
+    dotnet publish SampleApp/SampleApp.csproj -f "net${DOTNET_MAJOR}.0-maccatalyst" -c Release \
+        -p:TargetFrameworks="net${DOTNET_MAJOR}.0-maccatalyst" -p:EnableCodeSigning=false -p:EnablePackageSigning=false -p:CreatePackage=true
+    PKG=$(find SampleApp/bin/Release -name "*.pkg" | head -1)
+    [ -n "$PKG" ] || { echo "error: no .pkg was made"; exit 1; }
+    set_env "pkg-path" "$PKG"
+    ;;
+
+# ─────────────────────────────────────────────────────────────────────────
 # macOS → Mac App Store / TestFlight
 # ─────────────────────────────────────────────────────────────────────────
 MAC)
     download_project
     DOTNET_MAJOR=$(detect_dotnet_major)
     install_dotnet "$DOTNET_MAJOR"
-    dotnet workload install maui-maccatalyst --skip-manifest-update
+    install_apple_workload maui-maccatalyst MacCatalyst
     BUNDLE_ID=$(detect_bundle_id)
 
     setup_keychain
-    install_apple_signing "$BUNDLE_ID" "macos"
+    install_apple_signing "$BUNDLE_ID" mac
 
-    CODE_SIGNING_KEY=$(security find-identity -p codesigning -v \
-        | grep 'Apple Distribution' | head -n1 | awk -F '"' '{print $2}')
-    PKG_SIGNING_KEY=$(security find-identity -p macappstore -v \
-        | grep '3rd Party Mac Developer Installer' | head -n1 | awk -F '"' '{print $2}')
-    PROFILE=$(ls ~/Library/MobileDevice/Provisioning\ Profiles/*.mobileprovision 2>/dev/null | head -1)
+    CODE_SIGNING_KEY=$(security find-identity -p codesigning -v build.keychain | grep 'Apple Distribution' | head -n1 | awk -F '"' '{print $2}' || true)
+    PKG_SIGNING_KEY=$(security find-identity -v build.keychain | grep 'Mac Developer Installer' | head -n1 | awk -F '"' '{print $2}' || true)
+    [ -n "$CODE_SIGNING_KEY" ] && [ -n "$PKG_SIGNING_KEY" ] || { echo "error: the signing certificates could not be used on this machine"; exit 1; }
 
     dotnet publish SampleApp/SampleApp.csproj -f "net${DOTNET_MAJOR}.0-maccatalyst" -c Release \
         -p:TargetFrameworks="net${DOTNET_MAJOR}.0-maccatalyst" \
@@ -426,7 +477,7 @@ MAC)
         -p:EnableCodeSigning=true \
         -p:EnablePackageSigning=true \
         -p:CodesignKey="$CODE_SIGNING_KEY" \
-        -p:CodesignProvision="$PROFILE" \
+        -p:CodesignProvision="$PROFILE_NAME" \
         -p:PackageSigningKey="$PKG_SIGNING_KEY"
 
     PKG=$(find SampleApp/bin/Release/net${DOTNET_MAJOR}.0-maccatalyst/publish \
@@ -516,7 +567,9 @@ WebServer)
     build_web_server
     set_env "web-artifact" "web-site.tar.gz"
     # A deploy target reports when the site is live instead.
-    [ -z "${WEB_DEPLOY_TARGET:-}" ] && notify "✅ Website built"
+    # (an "if", not "&&": as the last line it made the script end with 1 for every Cloud Run / Azure site, so a good build
+    # counted as failed and was never deployed)
+    if [ -z "${WEB_DEPLOY_TARGET:-}" ]; then notify "✅ Website built"; fi
     ;;
 
 # ─────────────────────────────────────────────────────────────────────────
