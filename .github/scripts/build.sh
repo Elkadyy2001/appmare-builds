@@ -29,6 +29,8 @@ sdk_version_args() {
         [ "$2" = "ps" ] && echo "-Channel $1.0" || echo "--channel $1.0"
     fi
 }
+# fastlane is on GitHub's Macs, not on its Linux machines (Android builds run there).
+need_fastlane() { command -v fastlane >/dev/null 2>&1 || sudo gem install fastlane --no-document -q; }
 install_dotnet() {
     local major="$1"
     echo ">>> Installing .NET ${major}.0..."
@@ -78,6 +80,52 @@ notify() {
         }" || true
 }
 
+# ── iOS / Mac workload together with the Xcode it was made for ────────────
+# The iOS SDK 27.3 only builds with Xcode 27.3. A new workload is out before GitHub has its Xcode, so the newest pair that
+# is really on this machine is used: first today's workload, then the last one known to work with an older Xcode.
+xcode_for_workload() {   # platform (iOS | MacCatalyst) → path of the matching Xcode, or nothing
+    local root need
+    root=$(dirname "$(readlink -f "$(command -v dotnet)" 2>/dev/null || command -v dotnet)")
+    need=$(ls -d "$root/packs/Microsoft.$1.Sdk.net${DOTNET_MAJOR}.0_"* "$HOME/.dotnet/packs/Microsoft.$1.Sdk.net${DOTNET_MAJOR}.0_"* 2>/dev/null | sed 's/.*_//' | sort -V | tail -1 || true)
+    [ -n "$need" ] || return 0
+    ls -d "/Applications/Xcode_${need}.app" "/Applications/Xcode_${need}."*.app 2>/dev/null | sort -V | tail -1 || true
+}
+install_apple_workload() {   # workload id, platform
+    local found version
+    echo ">>> Xcodes here: $(ls -d /Applications/Xcode*.app | tr '\n' ' ')"
+    dotnet workload install "$1"   # (with --skip-manifest-update it installed the workload of an older preview)
+    found=$(xcode_for_workload "$2")
+    for version in 11.0.100.1; do
+        [ -n "$found" ] && break
+        echo ">>> No Xcode here for today's $1; trying workload set $version"
+        dotnet workload uninstall "$1" || true
+        rm -rf "$(dirname "$(command -v dotnet)")/packs/Microsoft.$2.Sdk.net"* "$HOME/.dotnet/packs/Microsoft.$2.Sdk.net"*
+        dotnet workload install "$1" --version "$version"
+        found=$(xcode_for_workload "$2")
+    done
+    [ -n "$found" ] || { echo "error: no Xcode on this machine fits the $1 workload"; exit 1; }
+    echo ">>> Using $found"
+    sudo xcode-select -s "$found"
+    xcodebuild -version
+}
+
+# ── Is every library the app needs inside it? ─────────────────────────────
+# An app with a missing one is built and uploaded without an error, and closes as soon as it is opened.
+check_libraries() {   # App.app
+    local root missing
+    root="$1"; [ -d "$root/Contents" ] && root="$root/Contents"
+    missing=$(cd "$root"; { find . -type f \( -path "*/Frameworks/*" -o -path "*/MacOS/*" -o -name "*.dylib" \); find . -maxdepth 1 -type f; } | while read -r file; do
+        file -b "$file" | grep -q Mach-O || continue
+        otool -L "$file" 2>/dev/null | awk '/^\t@rpath/ && !/weak\)/{print $1}' | while read -r need; do
+            need="${need#@rpath/}"
+            [ "${need#libswift}" = "$need" ] || continue
+            [ -e "Frameworks/$need" ] || [ -e "$need" ] || [ -e "MonoBundle/$need" ] || echo "$(basename "$file") needs $need"
+        done
+    done | sort -u)
+    [ -z "$missing" ] || { echo "error: the app would close as soon as it is opened, libraries are missing: $(echo "$missing" | tr '\n' ';')"; exit 1; }
+    echo ">>> Every library is in the app"
+}
+
 # ── Keychain setup (iOS + macOS) ───────────────────────────────────────────
 setup_keychain() {
     security create-keychain -p 2001 build.keychain
@@ -87,35 +135,52 @@ setup_keychain() {
     security set-keychain-settings -t 3600 -u build.keychain
 }
 
-# ── Apple signing via fastlane cert + sigh (no git repo needed) ────────────
-install_apple_signing() {
-    local bundle_id="$1"
-    local platform="${2:-ios}"   # ios | macos
+# ── Apple signing: certificate and profile from the customer's App Store Connect key (apple_signing.py) ──
+install_apple_signing() {   # bundle id, ios | mac → PROFILE_NAME
+    local out=/tmp/apple-signing file
+    rm -rf "$out"; mkdir -p "$out"
+    python3 -m venv /tmp/signing-env
+    /tmp/signing-env/bin/pip install -q pycryptodome==3.23.0   # fixed: another version could compute another key
+    NEEDS_PUSH=$(grep -rqs "aps-environment" SampleApp/Platforms/*/Entitlements.plist && echo 1 || echo 0) \
+        /tmp/signing-env/bin/python "$GITHUB_WORKSPACE/.github/scripts/apple_signing.py" "$1" "$2" "$out"
 
-    local api_key_json
-    api_key_json=$(jq -n \
-        --arg key       "$APIKEY" \
-        --arg key_id    "$KEYID" \
-        --arg issuer_id "$ISSUERID" \
-        '{key: $key, key_id: $key_id, issuer_id: $issuer_id, in_house: false}')
+    for file in AppleWWDRCAG2 AppleWWDRCAG3 AppleWWDRCAG4 AppleWWDRCAG6; do   # Apple's own certificates in between
+        curl -fsSL -o "$out/$file.crt" "https://www.apple.com/certificateauthority/$file.cer" && security import "$out/$file.crt" -k build.keychain >/dev/null 2>&1 || true
+    done
+    security import "$out/key.pem" -k build.keychain -T /usr/bin/codesign -T /usr/bin/productbuild -T /usr/bin/productsign -T /usr/bin/security
+    for file in "$out"/*.cer; do security import "$file" -k build.keychain; done
+    rm -f "$out/key.pem"
+    security set-key-partition-list -S apple-tool:,apple:,codesign:,productbuild:,productsign: -s -k 2001 build.keychain >/dev/null
+    for file in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+        mkdir -p "$file"; cp "$out"/*provision* "$file/"
+    done
+    PROFILE_NAME=$(cat "$out/profile-name.txt")
+}
 
-    # Download/create distribution certificate → installs into keychain
-    fastlane cert \
-        --api_key "$api_key_json" \
-        --platform "$platform" \
-        --output_path /tmp/certs
-
-    security set-key-partition-list \
-        -S apple-tool:,apple:,codesign: \
-        -s -k 2001 build.keychain
-
-    # Download/create provisioning profile → installs into ~/Library/MobileDevice/Provisioning Profiles/
-    fastlane sigh \
-        --api_key "$api_key_json" \
-        --app_identifier "$bundle_id" \
-        --platform "$platform" \
-        --output_path /tmp/profiles \
-        --skip_install false
+# ── Open an .apk on an Android phone (emulator) and see that it stays open ──
+open_on_android() {   # app.apk
+    local sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}" image="system-images;android-35;google_apis;x86_64" id pid
+    local adb="$sdk/platform-tools/adb"
+    id=$(detect_bundle_id)
+    echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules >/dev/null
+    sudo udevadm control --reload-rules; sudo udevadm trigger --name-match=kvm
+    yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" "$image" emulator platform-tools >/dev/null 2>&1 || true
+    export ANDROID_AVD_HOME=/tmp/avd; mkdir -p "$ANDROID_AVD_HOME"
+    echo no | "$sdk/cmdline-tools/latest/bin/avdmanager" create avd -n testphone -k "$image" -d pixel_7 --force >/dev/null
+    "$sdk/emulator/emulator" -avd testphone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 >/tmp/emulator.log 2>&1 &
+    timeout 300 "$adb" wait-for-device shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 2; done' || { tail -20 /tmp/emulator.log; echo "error: the Android phone did not start (not the app's fault)"; exit 1; }
+    "$adb" install -r "$1"
+    "$adb" logcat -c || true
+    "$adb" shell monkey -p "$id" -c android.intent.category.LAUNCHER 1 >/dev/null
+    sleep 45
+    "$adb" exec-out screencap -p > "$PWD/first-screen.png" || true
+    set_env "creds-path" "$PWD/first-screen.png"
+    pid=$("$adb" shell pidof "$id" | tr -d '\r' || true)
+    if [ -z "$pid" ] || "$adb" logcat -d -b crash | grep -q "$id"; then
+        "$adb" logcat -d -b crash | tail -80; "$adb" logcat -d | grep -iE "FATAL|AndroidRuntime|mono-rt|dotnet|DOTNET|UNHANDLED" | tail -60
+        echo "error: the app closed by itself after it was opened on an Android phone"; exit 1
+    fi
+    echo ">>> The app opened on an Android phone and stayed open"
 }
 
 # ── Set artifact paths as GitHub env vars ─────────────────────────────────
@@ -215,7 +280,7 @@ case "$PLATFORM" in
 # ─────────────────────────────────────────────────────────────────────────
 # Android: generate new keystore → APK + AAB only
 # ─────────────────────────────────────────────────────────────────────────
-Androidnewapk)
+Androidnewapk|AndroidCheck)
     download_project
     DOTNET_MAJOR=$(detect_dotnet_major)
     install_dotnet "$DOTNET_MAJOR"
@@ -247,6 +312,9 @@ Androidnewapk)
     set_env "apk-path"   "$APK"
     set_env "key-path"   "$(pwd)/AppMare.keystore"
     set_env "creds-path" "KeyStoreCredentials.txt"
+
+    # AppMare's own tests: does the app open on a phone and stay open? (never offered in the app)
+    if [ "$PLATFORM" = AndroidCheck ]; then open_on_android "$APK"; exit 0; fi
 
     notify "✅ Android APK/AAB build complete"
     ;;
@@ -312,6 +380,7 @@ playnew)
 
     # Deploy via fastlane supply (pre-installed on macOS runners)
     echo "$PLAYDATA" > /tmp/play-key.json
+    need_fastlane
     fastlane supply \
         --aab "$AAB" \
         --json_key /tmp/play-key.json \
@@ -348,6 +417,7 @@ playkey)
     AAB=$(find SampleApp/bin/Release/net${DOTNET_MAJOR}.0-android/publish -name "*Signed*.aab" | head -1)
 
     echo "$PLAYDATA" > /tmp/play-key.json
+    need_fastlane
     fastlane supply \
         --aab "$AAB" \
         --json_key /tmp/play-key.json \
@@ -366,25 +436,23 @@ IOS)
     download_project
     DOTNET_MAJOR=$(detect_dotnet_major)
     install_dotnet "$DOTNET_MAJOR"
-    dotnet workload install maui-ios --skip-manifest-update
+    install_apple_workload maui-ios iOS
     BUNDLE_ID=$(detect_bundle_id)
 
-    sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)" || true
-
     setup_keychain
-    install_apple_signing "$BUNDLE_ID" "ios"
+    install_apple_signing "$BUNDLE_ID" ios
 
-    CODE_SIGNING_KEY=$(security find-identity -p codesigning -v \
-        | grep '"' | head -n1 | awk -F '"' '{print $2}')
-    PROFILE=$(ls ~/Library/MobileDevice/Provisioning\ Profiles/*.mobileprovision 2>/dev/null | head -1)
+    CODE_SIGNING_KEY=$(security find-identity -p codesigning -v build.keychain | grep '"' | head -n1 | awk -F '"' '{print $2}' || true)
+    [ -n "$CODE_SIGNING_KEY" ] || { echo "error: the signing certificate could not be used on this machine"; exit 1; }
 
     dotnet publish SampleApp/SampleApp.csproj -f "net${DOTNET_MAJOR}.0-ios" -c Release \
         -p:TargetFrameworks="net${DOTNET_MAJOR}.0-ios" \
         -p:ArchiveOnBuild=true \
         -p:RuntimeIdentifier=ios-arm64 \
         -p:CodesignKey="$CODE_SIGNING_KEY" \
-        -p:CodesignProvision="$PROFILE"
+        -p:CodesignProvision="$PROFILE_NAME"
 
+    check_libraries "$(find SampleApp/bin/Release/net${DOTNET_MAJOR}.0-ios/ios-arm64 -maxdepth 1 -name "*.app" | head -1)"
     IPA=$(find SampleApp/bin/Release/net${DOTNET_MAJOR}.0-ios/ios-arm64/publish \
         -name "*.ipa" | head -1)
 
@@ -402,23 +470,92 @@ IOS)
     ;;
 
 # ─────────────────────────────────────────────────────────────────────────
+# iOS without an Apple key: only proves that the app builds (AppMare's own tests; the app never offers it).
+# ─────────────────────────────────────────────────────────────────────────
+IOSCheck)
+    download_project
+    DOTNET_MAJOR=$(detect_dotnet_major)
+    install_dotnet "$DOTNET_MAJOR"
+    install_apple_workload maui-ios iOS
+    # Push and the like need a profile, and this build has none.
+    for f in SampleApp/Platforms/*/Entitlements.plist; do printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict></dict></plist>' > "$f"; done
+    dotnet publish SampleApp/SampleApp.csproj -f "net${DOTNET_MAJOR}.0-ios" -c Release \
+        -p:TargetFrameworks="net${DOTNET_MAJOR}.0-ios" -p:RuntimeIdentifier=ios-arm64 -p:EnableCodeSigning=false -p:ArchiveOnBuild=false -p:BuildIpa=true
+    check_libraries "$(find SampleApp/bin/Release/net${DOTNET_MAJOR}.0-ios/ios-arm64 -maxdepth 1 -name "*.app" | head -1)"
+    IPA=$(find SampleApp/bin/Release -name "*.ipa" | head -1)
+    [ -n "$IPA" ] || { echo "error: no .ipa was made"; exit 1; }
+    set_env "ipa-path" "$IPA"
+
+    # A build that is made can still close at launch (iOS 27 closes an app without a scene): open it on an iPhone here.
+    BUNDLE_ID=$(detect_bundle_id)
+    dotnet build SampleApp/SampleApp.csproj -f "net${DOTNET_MAJOR}.0-ios" -c Release \
+        -p:TargetFrameworks="net${DOTNET_MAJOR}.0-ios" -p:RuntimeIdentifier=iossimulator-arm64 -p:EnableCodeSigning=false
+    APP=$(find SampleApp/bin/Release/net${DOTNET_MAJOR}.0-ios/iossimulator-arm64 -maxdepth 1 -name "*.app" | head -1)
+    PHONE=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries | sort_by(.key | capture("iOS-(?<a>[0-9]+)-(?<b>[0-9]+)") // {a:"0",b:"0"} | (.a|tonumber)*100 + (.b|tonumber)) | reverse | .[].value[] | select(.name | test("^iPhone [0-9]+"))][0].udid')
+    xcrun simctl boot "$PHONE" || true
+    xcrun simctl bootstatus "$PHONE" -b >/dev/null
+    find "$APP" \( -name "*.framework" -o -name "*.dylib" \) -print0 | xargs -0 -I{} codesign -f -s - {} 2>/dev/null || true
+    codesign -f -s - "$APP"
+    xcrun simctl install "$PHONE" "$APP"
+    touch /tmp/before-launch
+    PID=$(xcrun simctl launch --stdout=/tmp/app.out --stderr=/tmp/app.err "$PHONE" "$BUNDLE_ID" | awk '{print $NF}' || true)
+    sleep 30
+    xcrun simctl io "$PHONE" screenshot "$PWD/first-screen.png" || true
+    set_env "pkg-path" "$PWD/first-screen.png"
+    if ! kill -0 "${PID:-999999}" 2>/dev/null; then
+        echo ">>> What the app wrote:"; tail -60 /tmp/app.out /tmp/app.err 2>/dev/null || true
+        echo ">>> Opened again, with its console:"
+        ( xcrun simctl launch --console-pty "$PHONE" "$BUNDLE_ID" > /tmp/app.console 2>&1 & c=$!; sleep 20; kill $c 2>/dev/null ) || true
+        tail -80 /tmp/app.console || true
+        xcrun simctl spawn "$PHONE" log show --last 3m --style compact --predicate 'process == "SampleApp"' 2>/dev/null | grep -iE " (E|F) |exception|abort|reason" | tail -40 || true
+        echo ">>> Crash reports:"
+        for f in $(find ~/Library/Logs/DiagnosticReports "$HOME/Library/Developer/CoreSimulator/Devices/$PHONE" -name "*.ips" -newer /tmp/before-launch 2>/dev/null | head -2); do
+            tail -n +2 "$f" | jq -r '"\(.procName) \(.exception) \(.termination)", (.asi // {} | tostring), (.lastExceptionBacktrace // [] | .[0:14][] | "  \(.symbol // .imageOffset)"), (.faultingThread as $t | .threads[$t].frames[0:25][] | "  \(.symbol // .imageOffset)")' || head -c 4000 "$f"
+        done
+        xcrun simctl spawn "$PHONE" log show --last 2m --style compact --predicate 'process == "SampleApp" OR eventMessage CONTAINS "'"$BUNDLE_ID"'"' 2>/dev/null | grep -iE "error|fault|exception|terminat|scene|crash|abort" | tail -40 || true
+        echo "error: the app closed by itself after it was opened on an iPhone"; exit 1
+    fi
+    echo ">>> The app opened on an iPhone and stayed open"
+    echo ">>> What it wrote:"; grep -a "^\[" /tmp/app.out | tail -20 || true
+    ;;
+
+# The same for the Mac.
+MACCheck)
+    download_project
+    DOTNET_MAJOR=$(detect_dotnet_major)
+    install_dotnet "$DOTNET_MAJOR"
+    install_apple_workload maui-maccatalyst MacCatalyst
+    # Push and the like need a profile, and this build has none.
+    for f in SampleApp/Platforms/*/Entitlements.plist; do printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict></dict></plist>' > "$f"; done
+    dotnet publish SampleApp/SampleApp.csproj -f "net${DOTNET_MAJOR}.0-maccatalyst" -c Release \
+        -p:TargetFrameworks="net${DOTNET_MAJOR}.0-maccatalyst" -p:EnableCodeSigning=false -p:EnablePackageSigning=false -p:CreatePackage=true
+    PKG=$(find SampleApp/bin/Release -name "*.pkg" | head -1)
+    [ -n "$PKG" ] || { echo "error: no .pkg was made"; exit 1; }
+    set_env "pkg-path" "$PKG"
+    APP=$(find SampleApp/bin/Release -name "*.app" -maxdepth 5 | grep -v "maccatalyst-x64" | head -1)
+    codesign -f -s - --deep "$APP"
+    "$APP/Contents/MacOS/"* > /tmp/mac-app.log 2>&1 &
+    PID=$!; sleep 25
+    kill -0 "$PID" 2>/dev/null || { tail -40 /tmp/mac-app.log; echo "error: the app closed by itself after it was opened on a Mac"; exit 1; }
+    kill "$PID"; echo ">>> The app opened on a Mac and stayed open"
+    ;;
+
+# ─────────────────────────────────────────────────────────────────────────
 # macOS → Mac App Store / TestFlight
 # ─────────────────────────────────────────────────────────────────────────
 MAC)
     download_project
     DOTNET_MAJOR=$(detect_dotnet_major)
     install_dotnet "$DOTNET_MAJOR"
-    dotnet workload install maui-maccatalyst --skip-manifest-update
+    install_apple_workload maui-maccatalyst MacCatalyst
     BUNDLE_ID=$(detect_bundle_id)
 
     setup_keychain
-    install_apple_signing "$BUNDLE_ID" "macos"
+    install_apple_signing "$BUNDLE_ID" mac
 
-    CODE_SIGNING_KEY=$(security find-identity -p codesigning -v \
-        | grep 'Apple Distribution' | head -n1 | awk -F '"' '{print $2}')
-    PKG_SIGNING_KEY=$(security find-identity -p macappstore -v \
-        | grep '3rd Party Mac Developer Installer' | head -n1 | awk -F '"' '{print $2}')
-    PROFILE=$(ls ~/Library/MobileDevice/Provisioning\ Profiles/*.mobileprovision 2>/dev/null | head -1)
+    CODE_SIGNING_KEY=$(security find-identity -p codesigning -v build.keychain | grep 'Apple Distribution' | head -n1 | awk -F '"' '{print $2}' || true)
+    PKG_SIGNING_KEY=$(security find-identity -v build.keychain | grep 'Mac Developer Installer' | head -n1 | awk -F '"' '{print $2}' || true)
+    [ -n "$CODE_SIGNING_KEY" ] && [ -n "$PKG_SIGNING_KEY" ] || { echo "error: the signing certificates could not be used on this machine"; exit 1; }
 
     dotnet publish SampleApp/SampleApp.csproj -f "net${DOTNET_MAJOR}.0-maccatalyst" -c Release \
         -p:TargetFrameworks="net${DOTNET_MAJOR}.0-maccatalyst" \
@@ -426,7 +563,7 @@ MAC)
         -p:EnableCodeSigning=true \
         -p:EnablePackageSigning=true \
         -p:CodesignKey="$CODE_SIGNING_KEY" \
-        -p:CodesignProvision="$PROFILE" \
+        -p:CodesignProvision="$PROFILE_NAME" \
         -p:PackageSigningKey="$PKG_SIGNING_KEY"
 
     PKG=$(find SampleApp/bin/Release/net${DOTNET_MAJOR}.0-maccatalyst/publish \
@@ -516,7 +653,9 @@ WebServer)
     build_web_server
     set_env "web-artifact" "web-site.tar.gz"
     # A deploy target reports when the site is live instead.
-    [ -z "${WEB_DEPLOY_TARGET:-}" ] && notify "✅ Website built"
+    # (an "if", not "&&": as the last line it made the script end with 1 for every Cloud Run / Azure site, so a good build
+    # counted as failed and was never deployed)
+    if [ -z "${WEB_DEPLOY_TARGET:-}" ]; then notify "✅ Website built"; fi
     ;;
 
 # ─────────────────────────────────────────────────────────────────────────
