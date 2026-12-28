@@ -13,6 +13,8 @@ on:
           - playnew
           - playkey
           - IOS
+          - IOSCheck
+          - MACCheck
           - MAC
           - Windows
           - Web
@@ -50,7 +52,9 @@ jobs:
 
   # ── Android ────────────────────────────────────────────────────────────────
   android:
-    runs-on: macos-latest
+    # Linux, not a Mac: Android needs no Mac, and GitHub has few of them. On 2026-12-28 an Android build waited 15 minutes
+    # for a Mac and was dropped ("The job was not acquired by Runner"): the customer's publish just failed.
+    runs-on: ubuntu-latest
     environment: ${{ inputs.env_id }}
     if: contains(fromJson('["Androidnewapk","androidkeystore","playnew","playkey"]'), inputs.platform)
     steps:
@@ -146,9 +150,11 @@ jobs:
 
   # ── Apple (iOS + macOS) ───────────────────────────────────────────────────
   apple:
-    runs-on: macos-15
+    # MAUI 11 needs Xcode 27, which only this image has (macos-15 stops at 26.3, macos-26 at 26.6): every iPhone and Mac
+    # build ended with "requires Xcode 27.0".
+    runs-on: xcode-27
     environment: ${{ inputs.env_id }}
-    if: inputs.platform == 'IOS' || inputs.platform == 'MAC'
+    if: inputs.platform == 'IOS' || inputs.platform == 'IOSCheck' || inputs.platform == 'MACCheck' || inputs.platform == 'MAC'
     steps:
       - uses: actions/checkout@v4
 
