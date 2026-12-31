@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # AppMare Build Script — handles all platforms
 # Usage: bash build.sh <platform>
-# Platforms: Androidnewapk | androidkeystore | playnew | playkey | IOS | MAC | Windows | Web | WebServer | WebCloudRunDeploy | WebAzureDeploy
+# Platforms: Androidnewapk | androidkeystore | playnew | playkey | IOS | MAC | Windows | Web | WebServer | WebBrowser | WebCloudRunDeploy | WebAzureDeploy
 set -euo pipefail
 
 PLATFORM="${1:?Usage: build.sh <platform>}"
@@ -209,13 +209,17 @@ ensure_maui_sdk_pack() {
     (cd "$dest" && unzip -q -o /tmp/maui-sdk.nupkg)
 }
 
+# Mauneo's patcher targets the final .NET 11 runtime, alongside the pinned RC SDK.
+ensure_final_runtime() {
+    if [ "$(detect_dotnet_major)" = 11 ] && ! dotnet --list-runtimes | grep -q 'Microsoft.NETCore.App 11.0.0 \['; then
+        curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --runtime dotnet --version 11.0.0 --install-dir "$HOME/.dotnet"
+    fi
+}
+
 publish_web_server() {
     DOTNET_MAJOR=$(detect_dotnet_major)
     install_dotnet "$DOTNET_MAJOR"
-    # The MauiWeb patcher targets the final .NET 11 runtime, alongside the pinned RC SDK.
-    if [ "$DOTNET_MAJOR" = 11 ] && ! dotnet --list-runtimes | grep -q 'Microsoft.NETCore.App 11.0.0 \['; then
-        curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --runtime dotnet --version 11.0.0 --install-dir "$HOME/.dotnet"
-    fi
+    ensure_final_runtime
     # NativeAOT links with clang; zlib for System.IO.Compression.
     if ! command -v clang &>/dev/null || ! dpkg -s zlib1g-dev &>/dev/null; then
         $SUDO apt-get update -qq && DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq clang zlib1g-dev
@@ -268,6 +272,55 @@ DOCKER
 
     tar czf web-site.tar.gz -C web-site .
     ls -la web-site
+    echo ">>> Website built: $(du -sh web-site | cut -f1)"
+}
+
+# ── Website that runs in the visitor's browser (Mauneo Browser) ────────────
+# The public package AppMare.Mauneo.Maui.Browser turns SampleApp into plain files (JavaScript); no key or secret is needed.
+# Packaged as web-site.tar.gz with one folder, wwwroot/: AppMare's hosting only sends the files.
+MAUNEO_BROWSER_VERSION="${MAUNEO_BROWSER_VERSION:-1.4.2-preview.4}"
+build_web_browser() {
+    download_project
+    install_dotnet "$(detect_dotnet_major)"
+    ensure_final_runtime
+    ensure_maui_sdk_pack
+    node --version
+
+    local title dir=SampleApp.WebBrowser
+    title=$({ grep -oE '<ApplicationTitle>[^<]+' SampleApp/SampleApp.csproj || true; } | head -1 | sed -E 's/<[^>]+>//')
+    mkdir -p "$dir"
+    # Mauneo was called MauiWeb: projects written with the old name get today's, or the server's library would come along and the
+    # app would not start in a browser. (AppMare.MauiWeb.X 1.2.2 -> AppMare.Mauneo.X, namespace MauiWeb -> Mauneo.)
+    find SampleApp SampleApp.Web -type f \( -name '*.cs' -o -name '*.csproj' -o -name '*.xaml' \) -not -path '*/obj/*' -not -path '*/bin/*' -print0 |
+        V="$MAUNEO_BROWSER_VERSION" xargs -0 perl -pi -e 's/AppMare\.MauiWeb(\.\w+)?" Version="[^"]+"/"AppMare.Mauneo".($1 || ".Maui")."\" Version=\"$ENV{V}\""/ge; s/AppMare\.Mauneo(\.\w+)" Version="[^"]+"/AppMare.Mauneo$1" Version="$ENV{V}"/g; s/(?<!AppMare)(?<!AppMare\.)MauiWeb/Mauneo/g'
+    # WebPages.cs (written by AppMare's export) gives each page its address. The names of the add-ons are those of SampleApp.Web.
+    cat > "$dir/$dir.csproj" <<PROJECT
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <SkipValidateMauiImplicitPackageReferences>true</SkipValidateMauiImplicitPackageReferences>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <RestoreAdditionalProjectSources>\$(RestoreAdditionalProjectSources);\$(MSBuildThisFileDirectory)../SampleApp/local_packages</RestoreAdditionalProjectSources>
+    <MauneoTitle>${title:-Website}</MauneoTitle>
+    <MauneoSetup>WebPages.Register</MauneoSetup>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../SampleApp.Web/WebPages.cs" />
+    <ProjectReference Include="../SampleApp/SampleApp.csproj" />
+    <PackageReference Include="AppMare.Mauneo.Maui.Browser" Version="$MAUNEO_BROWSER_VERSION" />
+    <PackageReference Include="AppMare.Mauneo.Toolkit" Version="$MAUNEO_BROWSER_VERSION" />
+    <PackageReference Include="AppMare.Mauneo.Maps" Version="$MAUNEO_BROWSER_VERSION" />
+  </ItemGroup>
+</Project>
+PROJECT
+    # AppMareWebsite=true: the app project builds only net11.0 (no mobile workloads needed here).
+    dotnet publish "$dir/$dir.csproj" -c Release -p:AppMareWebsite=true
+    local site="$dir/bin/Release/net11.0/publish/wwwroot"
+    [ -f "$site/index.html" ] || { echo "error: the website has no pages"; exit 1; }
+
+    rm -rf web-site && mkdir -p web-site
+    cp -R "$site" web-site/wwwroot
+    tar czf web-site.tar.gz -C web-site .
     echo ">>> Website built: $(du -sh web-site | cut -f1)"
 }
 
@@ -656,6 +709,15 @@ WebServer)
     # (an "if", not "&&": as the last line it made the script end with 1 for every Cloud Run / Azure site, so a good build
     # counted as failed and was never deployed)
     if [ -z "${WEB_DEPLOY_TARGET:-}" ]; then notify "✅ Website built"; fi
+    ;;
+
+# ─────────────────────────────────────────────────────────────────────────
+# Website that runs in the visitor's browser → web-site.tar.gz
+# ─────────────────────────────────────────────────────────────────────────
+WebBrowser)
+    build_web_browser
+    set_env "web-artifact" "web-site.tar.gz"
+    notify "✅ Website built"
     ;;
 
 # ─────────────────────────────────────────────────────────────────────────
