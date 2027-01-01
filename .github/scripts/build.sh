@@ -278,7 +278,7 @@ DOCKER
 # ── Website that runs in the visitor's browser (Mauneo Browser) ────────────
 # The public package AppMare.Mauneo.Maui.Browser turns SampleApp into plain files (JavaScript); no key or secret is needed.
 # Packaged as web-site.tar.gz with one folder, wwwroot/: AppMare's hosting only sends the files.
-MAUNEO_BROWSER_VERSION="${MAUNEO_BROWSER_VERSION:-1.4.2-preview.4}"
+MAUNEO_BROWSER_VERSION="${MAUNEO_BROWSER_VERSION:-1.4.2-preview.5}"
 build_web_browser() {
     download_project
     install_dotnet "$(detect_dotnet_major)"
